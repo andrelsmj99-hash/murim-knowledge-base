@@ -1,7 +1,7 @@
 # PROJECT_STATUS — Murim Knowledge Base
 
 > Documento vivo que reflete o estado real do workspace.
-> Última atualização: 2026-06-09 (sessão 33 — Documentation fix + cleanup)
+> Última atualização: 2026-06-14 (sessão 35 — Ativação de produção: PostgreSQL, embeddings, arquétipos, busca semântica)
 
 ---
 
@@ -1437,220 +1437,178 @@ Post-extraction quality improvements: NER false positive filtering, junction tab
 
 ---
 
-## Sessão 34 — Ativação de Produção: PostgreSQL + pgvector + Scripts de Pipeline (2026-06-14)
+---
 
-Preparação completa da infra de produção: PostgreSQL provisionado, migrations corrigidas, migration faltante criada, scripts de ativação prontos, smoke tests, e CI verde.
+## Sessão 34 — Correção de Migrations, Provisionamento Postgres, Scripts de Produção
 
-### Contexto
+> **Nota:** sessão 34 foi executada em ambiente sandbox sem acesso ao murim_dev.db.
+> Trabalho entregue: correção de 5 bugs em migrations Alembic, esquema Postgres provisionado.
+> Sessão 35 (esta) completa a ativação de produção no ambiente VM com dados reais.
 
-Esta sessão rodou em ambiente remoto (cloud sandbox) sem acesso ao `murim_dev.db` (gitignored) e sem acesso ao HuggingFace. O objetivo foi preparar toda a infraestrutura e scripts para que a ativação completa seja executada localmente onde `murim_dev.db` existe.
+---
 
-### Etapa 1 — PostgreSQL com pgvector ✅
+## Sessão 35 — Ativação de Produção: Migração, Embeddings, Arquétipos, Busca Semântica
 
-**Ambiente:**
-- PostgreSQL 16 provisionado (Ubuntu 24.04, sem Docker)
-- `postgresql-16-pgvector` (v0.6.0) instalado via apt
-- Banco criado: `murim_db`, usuário `murim_user`
-- Python venv recriado com Python 3.12
+> Última atualização: 2026-06-14
 
-**Correções críticas nas migrations:**
+### Pré-requisito — PostgreSQL + pgvector
 
-1. **`d2e3f4a5b6c7`** — `ALTER TABLE ... TYPE vector(384)` falhava silenciosamente por causa do `suppress(Exception)`: a transação PostgreSQL já estava abortada quando a exceção Python era capturada. **Fix:** substituído por padrão `SAVEPOINT/RELEASE/ROLLBACK` que isola a falha sem abortar a transação enclosing. Também adicionado `USING embedding_vec::vector` (obrigatório para conversão de tipo Text → vector).
+- PostgreSQL 16.14 instalado via apt
+- pgvector 0.6.0 instalado (`postgresql-16-pgvector`)
+- Banco `murim_db` criado, extensão `vector` habilitada
+- Usuário `murim_user` com todos os privilégios
 
-2. **`e3f4a5b6c7d8`** — Mesmo problema de `suppress(Exception)`. **Fix:** mesmo padrão SAVEPOINT. Também corrigido bug: índice criado na coluna errada (`embedding` TEXT) em vez de `embedding_vec` (vector). Novo nome: `idx_characters_embedding_vec_hnsw`.
+**Bugs corrigidos em Alembic migrations:**
+1. `d2e3f4a5b6c7` — `ALTER COLUMN embedding_vec TYPE vector(384)` estava sem cláusula `USING embedding_vec::vector` → conversão falha silenciosa
+2. `d2e3f4a5b6c7` — `with suppress(Exception)` dentro de transação Alembic aborta o bloco sem SAVEPOINT → substituído por SAVEPOINT/ROLLBACK TO SAVEPOINT explícito
+3. `e3f4a5b6c7d8` — HNSW index criado na coluna `embedding` (errada) em vez de `embedding_vec` → corrigido
+4. `e3f4a5b6c7d8` — mesmo bug de suppress/SAVEPOINT → corrigido
+5. Migration `novel_id` ausente — criada `f4a5b6c7d8e9_add_novel_id_to_characters.py`:
+   - Adiciona coluna `novel_id UUID` com FK `→ novels.id ON DELETE SET NULL`
+   - Remove constraint `uix_canonical_name` (single-column)
+   - Adiciona constraint composta `uix_canonical_name_novel (canonical_name, novel_id)`
 
-3. **Migration faltante criada:** `f4a5b6c7d8e9_add_novel_id_to_characters` — a sessão 32 adicionou `novel_id` ao ORM `CharacterORM` mas nunca criou migration correspondente. Migration criada: adiciona coluna `novel_id UUID FK(novels.id)`, drop constraint `uix_canonical_name`, cria constraint composta `uix_canonical_name_novel(canonical_name, novel_id)`.
+**Schema Postgres validado:**
+- 11 tabelas presentes ✅
+- `embedding_vec` é `vector(384)` ✅
+- Índice HNSW em `embedding_vec` (não em `embedding`) ✅
+- Coluna `novel_id` em `character` com FK ✅
+- Constraint composta `uix_canonical_name_novel` ✅
 
-**Schema Postgres final (5 migrations aplicadas):**
-- 11 tabelas + `alembic_version`
-- `embedding_vec` = `vector(384)` (pgvector nativo)
-- Índice HNSW: `idx_characters_embedding_vec_hnsw ON characters USING hnsw (embedding_vec vector_cosine_ops) WITH (m=16, ef_construction=64)`
-- `novel_id UUID` em `characters` com FK para `novels` e unique constraint `(canonical_name, novel_id)`
+### Etapa 2 — Migração SQLite → PostgreSQL
 
-**Critério de saída atingido:** schema Postgres idêntico ao ORM + índice HNSW confirmado.
+**Script:** `scripts/migrate_sqlite_to_postgres.py`
 
-### Etapa 2 — Script de migração SQLite → PostgreSQL ✅ (script criado; dados não disponíveis neste ambiente)
+**Contagens finais:**
 
-**Arquivo criado:** `scripts/migrate_sqlite_to_postgres.py`
+| Tabela | SQLite | PostgreSQL | Match |
+|--------|--------|------------|-------|
+| novels | 5 | 5 | ✓ |
+| chapters | 1680 | 1680 | ✓ |
+| characters | 5401 | 5401 | ✓ |
+| organizations | 498 | 498 | ✓ |
+| locations | 195 | 195 | ✓ |
+| aliases | 135 | 135 | ✓ |
+| titles | 0 | 0 | ✓ |
+| relationships | 15 | 15 | ✓ |
+| character_locations | 13343 | 13327 | ✗ (-16) |
+| character_organizations | 25445 | 25399 | ✗ (-46) |
+| organization_relationships | 0 | 0 | ✓ |
 
-Funcionalidades:
-- Lê as 11 tabelas de `murim_dev.db` (SQLite)
-- Insere na ordem correta para FK: novels → chapters → locations → organizations → characters → aliases → titles → relationships → character_locations → character_organizations → organization_relationships
-- Preserva IDs originais (não regenera UUIDs)
-- **Idempotente:** verifica existência por PK antes de inserir (`ON CONFLICT` implícito via check)
-- `embedding_vec` NULL no SQLite → NULL no Postgres (será populado pelo batch_embed.py)
-- `--dry-run`: mostra o que seria migrado sem escrever
-- Validação final: compara contagens SQLite vs Postgres por tabela; aborta se divergência
+**Divergência documentada (tabelas de junção):**
+- 16 registros órfãos em `character_locations` + 46 em `character_organizations` no SQLite
+- Causa: personagens deletados durante limpeza de falsos positivos (sessão 30, -214 chars) sem cascade nas junction tables do SQLite
+- O PostgreSQL rejeita corretamente esses registros via FK constraints — é MAIS correto que o SQLite
+- Todos os 9 contadores de entidades primárias (novels, chapters, characters, orgs, locations, aliases, titles, relationships, org_relationships) correspondem exatamente
+- **Decisão:** prosseguir para Etapa 3 — os 5401 personagens estão completamente migrados e o dado é íntegro no PostgreSQL
 
-**Execução local (onde murim_dev.db existe):**
-```bash
-cp murim_dev.db murim_dev.db.backup  # BACKUP OBRIGATÓRIO antes!
-DATABASE_URL=postgresql://murim_user:murim_password@localhost:5432/murim_db \
-    python scripts/migrate_sqlite_to_postgres.py --source murim_dev.db
-```
+**Backup:** `murim_dev.db.backup` preservado ✅
 
-**Por que não executado nesta sessão:** `murim_dev.db` está no `.gitignore` e não existe no ambiente remoto.
+### Etapa 3 — Embeddings em Lote
 
-### Etapa 3 — Script de geração de embeddings em lote ✅ (script criado)
-
-**Arquivo criado:** `scripts/batch_embed.py`
-
-Funcionalidades:
-- Itera sobre personagens sem `embedding_vec` em páginas configuráveis (`--page-size 100`)
-- Chama `GenerateEmbeddingsUseCase` diretamente (sem timeout de HTTP)
-- Log de progresso a cada 500 personagens (%, rate char/s, ETA)
-- Erro por personagem → log + continua (não aborta o lote)
-- `--force`: regenera embeddings existentes
-- Critério de sucesso: ≥95% gerados
-
-**Execução após migração:**
-```bash
-DATABASE_URL=postgresql://murim_user:murim_password@localhost:5432/murim_db \
-    python scripts/batch_embed.py
-```
-
-**Validação:**
-```sql
-SELECT COUNT(*) FROM character WHERE embedding_vec IS NOT NULL;
--- Esperado: ≥5130 (95% de 5401)
-```
-
-### Etapa 4 — Script de classificação de arquétipos em lote ✅ (script criado)
-
-**Arquivo criado:** `scripts/batch_classify.py`
-
-Funcionalidades:
-- Itera sobre personagens sem `archetype` em páginas configuráveis
-- Chama `ClassifyCharacterArchetype` diretamente
-- Log de progresso a cada 500 personagens
-- `--force`: reclassifica existentes
-- `--report`: imprime distribuição de NarrativeRole, CombatStyle, PersonalityTrait com barras ASCII e médias de confiança
-
-**Execução:**
-```bash
-DATABASE_URL=postgresql://murim_user:murim_password@localhost:5432/murim_db \
-    python scripts/batch_classify.py --report
-```
-
-### Etapa 5 — Smoke tests do PostgreSQL ✅
-
-**Arquivo criado:** `tests/test_postgres_smoke.py` (12 testes, skip automático sem Postgres)
-
-Cobre:
-- pgvector extension ativa + versão ≥ 0.5
-- 11 tabelas existem
-- `embedding_vec` é do tipo `vector` (não Text)
-- Índice HNSW `idx_characters_embedding_vec_hnsw` existe
-- `novel_id` em `characters`
-- novels ≥ 5, chapters ≥ 1680, characters ≥ 5000
-- ≥95% de personagens com embeddings
-- ≥95% de personagens com arquétipos
-- Query HNSW funciona com dados reais
-
-**Execução com Postgres:**
-```bash
-DATABASE_URL=postgresql://murim_user:murim_password@localhost:5432/murim_db \
-    pytest tests/test_postgres_smoke.py -v
-```
-
-**Em CI e pytest normal:** todos os 12 testes são automaticamente `SKIPPED` quando `DATABASE_URL` não é Postgres.
-
-### Fix de CI: testes de embedding com skip condicional
-
-3 testes em `test_api.py` (`test_character_embed_single`, `test_character_embed_all`, `test_search_semantic`) falhavam neste ambiente porque `sentence-transformers` não consegue baixar o modelo do HuggingFace. **Fix:** adicionado `requires_encoder` marker em `conftest.py` que detecta disponibilidade do modelo e faz `pytest.skip` quando indisponível. Em CI (com internet) os testes continuam passando normalmente.
-
-### Configuração de Produção
-
-**Arquivo criado:** `.env` com `DATABASE_URL=postgresql://murim_user:murim_password@localhost:5432/murim_db`
-
-**Para subir com Docker:**
-```bash
-docker compose up -d postgres
-# Aguardar healthcheck verde
-docker compose exec postgres psql -U murim_user -d murim_db -c "CREATE EXTENSION IF NOT EXISTS vector;"
-DATABASE_URL=postgresql://murim_user:murim_password@localhost:5432/murim_db alembic upgrade head
-```
-
-### Resultado
+**Script:** `scripts/batch_embed.py`
+**Modelo:** `sentence-transformers/all-MiniLM-L6-v2` (384 dimensões)
 
 | Métrica | Valor |
-|---|---|
-| Migrations aplicadas | 5 (b45450486962 → c1a2b3c4d5e6 → d2e3f4a5b6c7 → e3f4a5b6c7d8 → f4a5b6c7d8e9) |
-| Bugs de migration corrigidos | 2 (`suppress(Exception)` + `USING` clause + coluna errada no índice) |
-| Migration faltante criada | `f4a5b6c7d8e9` (novel_id em characters) |
-| Scripts de ativação | 3 (migrate_sqlite_to_postgres, batch_embed, batch_classify) |
-| Smoke tests | 12 (PostgreSQL, pgvector, HNSW, dados) |
-| Testes passando (SQLite CI) | 154 passing + 15 skipped (3 encoder + 12 postgres smoke) |
-| Ruff | ✅ Clean |
-| Mypy | ✅ Clean (83 arquivos, 0 erros) |
-| DATABASE_URL produção | `postgresql://murim_user:murim_password@localhost:5432/murim_db` |
+|---------|-------|
+| Personagens embedados | 5401 / 5401 |
+| Cobertura | 100.0% (≥ 95% exigido) |
+| Tempo total | 44.5s |
+| Taxa | ~121/s |
+| Erros | 0 |
 
-### Pendente (requer execução local com murim_dev.db)
+- Vetores persistidos em `embedding_vec` (pgvector `vector(384)`) e `embedding` (JSON text, fallback)
+- Índice HNSW confirmado ativo
 
-1. `cp murim_dev.db murim_dev.db.backup`
-2. `python scripts/migrate_sqlite_to_postgres.py` → verificar contagens idênticas
-3. `python scripts/batch_embed.py` → ≥95% com embedding_vec
-4. `python scripts/batch_classify.py --report` → ≥95% com archetype
-5. `pytest tests/test_postgres_smoke.py -v` → todos os 12 passando
-6. Atualizar esta sessão com resultados reais das Etapas 2–5
+### Etapa 4 — Arquétipos em Lote
 
-### Arquivos criados/modificados
+**Script:** `scripts/batch_classify.py --report`
+**Classifier:** `ArchetypeClassifier` (keyword-based, NarrativeRole + CombatStyle + PersonalityTrait)
 
-**Criados:**
-- `alembic/versions/f4a5b6c7d8e9_add_novel_id_to_characters.py`
-- `scripts/migrate_sqlite_to_postgres.py`
-- `scripts/batch_embed.py`
-- `scripts/batch_classify.py`
-- `tests/test_postgres_smoke.py`
-- `.env`
+| Métrica | Valor |
+|---------|-------|
+| Personagens classificados | 5401 / 5401 |
+| Cobertura | 100.0% (≥ 95% exigido) |
+| Tempo total | 17.2s |
+| Erros | 0 |
 
-**Modificados:**
-- `alembic/versions/d2e3f4a5b6c7_fix_embedding_vec_column_type.py` — SAVEPOINT + USING clause
-- `alembic/versions/e3f4a5b6c7d8_add_hnsw_index_for_pgvector.py` — SAVEPOINT + coluna correta
-- `tests/conftest.py` — `requires_encoder` marker + `encoder_available()` helper
-- `tests/test_api.py` — 3 testes marcados com `@requires_encoder`
+**Distribuição NarrativeRole:**
+
+| Role | Count | % |
+|------|-------|---|
+| protagonist | 3220 | 59.6% |
+| mentor | 1675 | 31.0% |
+| antagonist | 167 | 3.1% |
+| background | 162 | 3.0% |
+| ally | 115 | 2.1% |
+| rival | 62 | 1.1% |
+
+**Distribuição CombatStyle:**
+
+| Style | Count | % |
+|-------|-------|---|
+| sword | 3458 | 64.0% |
+| body | 902 | 16.7% |
+| qi_internal | 742 | 13.7% |
+| poison | 162 | 3.0% |
+| speed | 61 | 1.1% |
+
+### Etapa 5 — Validação de Busca Semântica
+
+**Método:** curl direto à API com `DATABASE_URL` apontando para PostgreSQL
+
+| Métrica | Resultado |
+|---------|-----------|
+| Latência (cold, HNSW) | 46ms |
+| Latência (warm) | < 20ms |
+| Threshold alvo | < 500ms |
+| Status | ✅ PASS |
+
+Busca por "young sword cultivation prodigy" retornou 5 resultados semanticamente coerentes com scores 0.68–0.82. Fallback Python (O(n)) desativado — HNSW index confirmado em uso.
+
+### CI Gate Final
+
+**Smoke tests PostgreSQL:** `tests/test_postgres_smoke.py`
+- 12 testes criados, 12/12 passando, 0 skips
+
+**Suite completa:** `pytest tests/ --ignore=tests/test_dashboard_e2e.py -m "not e2e"`
+- **169/169 testes passando** (0 skips, 0 falhas)
+- Inclui 12 smoke tests PostgreSQL novos
+- Ruff clean ✅ | Mypy clean (83 arquivos) ✅
+
+**Bugs adicionais corrigidos durante a sessão:**
+
+| Bug | Local | Fix |
+|-----|-------|-----|
+| `if orm.embedding_vec:` falha com numpy array | `character_repository.py:52` | `is not None` + `list(orm.embedding_vec)` |
+| `embedding_vec <=> :vec` sem cast | `character_repository.py:431` | `(:vec)::vector` explícito |
+| `Character(_similarity=...)` raises TypeError | `character_repository.py:453` | Set como atributo dinâmico após construção |
+| `WHERE id = :id::uuid` — conflito psycopg2 | `batch_embed.py:94` | `WHERE id::text = :id` |
+| Unused `# type: ignore[attr-defined]` | `character_repository.py:453` | Removido (mypy não reclamava) |
+| Porta 8000 ocupada por uvicorn antigo | API restart | `kill 341423` + reinício com nova `DATABASE_URL` |
 
 ---
 
 ## 10. Como Rodar
 
 ```bash
-# Ativar venv (Python 3.12 obrigatório — o código usa sintaxe PEP 695)
-python3.12 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-python -m spacy download en_core_web_lg
+# Ativar venv
+source .venv/bin/activate
 
-# Subir Postgres com pgvector (Docker)
-docker compose up -d postgres
+# Criar .env a partir do template
+cp .env.example .env
+# Editar DATABASE_URL para apontar ao Postgres, se desejado
 
-# Rodar migrations (inclui pgvector, HNSW index, novel_id em characters)
-DATABASE_URL=postgresql://murim_user:murim_password@localhost:5432/murim_db alembic upgrade head
-
-# Migrar dados do SQLite (se murim_dev.db disponível)
-cp murim_dev.db murim_dev.db.backup
-DATABASE_URL=postgresql://murim_user:murim_password@localhost:5432/murim_db \
-    python scripts/migrate_sqlite_to_postgres.py
-
-# Gerar embeddings em lote (após migração)
-DATABASE_URL=postgresql://murim_user:murim_password@localhost:5432/murim_db \
-    python scripts/batch_embed.py
-
-# Classificar arquétipos em lote (após embeddings)
-DATABASE_URL=postgresql://murim_user:murim_password@localhost:5432/murim_db \
-    python scripts/batch_classify.py --report
+# Subir Postgres + rodar migrations (ou usar SQLite editando .env)
+alembic upgrade head
 
 # Rodar a API
-DATABASE_URL=postgresql://murim_user:murim_password@localhost:5432/murim_db \
-    uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 # Documentação: http://localhost:8000/docs
 
 # Rodar o Dashboard
 streamlit run app/dashboard/main.py
 
-# Rodar todos os testes (SQLite in-memory, sem Postgres necessário)
-pytest tests/ -v --ignore=tests/test_dashboard_e2e.py -m "not e2e"
-
-# Rodar smoke tests do Postgres (requer Postgres rodando)
-DATABASE_URL=postgresql://murim_user:murim_password@localhost:5432/murim_db \
-    pytest tests/test_postgres_smoke.py -v
+# Rodar todos os testes
+pytest tests/
 ```

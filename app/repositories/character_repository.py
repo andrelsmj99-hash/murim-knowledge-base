@@ -14,7 +14,6 @@ import math
 import uuid as uuid_module
 
 from sqlalchemy import or_, select
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.entities import Alias as EntityAlias
@@ -50,14 +49,14 @@ def _to_entity(orm: CharacterORM) -> Character:
 
     # Prefer pgvector column if available, fallback to JSON text
     embedding = orm.embedding
-    if hasattr(orm, "embedding_vec") and orm.embedding_vec:
+    if hasattr(orm, "embedding_vec") and orm.embedding_vec is not None:
         try:
             import json
 
             embedding = (
                 json.loads(orm.embedding_vec)
                 if isinstance(orm.embedding_vec, str)
-                else orm.embedding_vec
+                else list(orm.embedding_vec)
             )
         except Exception:
             logger.debug("Failed to parse embedding_vec for character %s", orm.id, exc_info=True)
@@ -423,14 +422,15 @@ class CharacterRepository(ICharacterRepository):
             # Convert query vector to PostgreSQL array format
             vec_str = "[" + ",".join(str(x) for x in query_vec) + "]"
 
-            # Use cosine similarity via pgvector (<=> operator)
+            # Use cosine similarity via pgvector (<=> operator).
+            # Explicit ::vector cast required for psycopg2 string parameters.
             stmt = text("""
-                SELECT id, name, canonical_name, gender, first_appearance,
-                       appearance_frequency, embedding, embedding_vec,
-                       1 - (embedding_vec <=> :vec) as similarity
+                SELECT id::text, name, canonical_name, gender, first_appearance,
+                       appearance_frequency, embedding,
+                       1 - (embedding_vec <=> (:vec)::vector) as similarity
                 FROM characters
                 WHERE embedding_vec IS NOT NULL
-                ORDER BY embedding_vec <=> :vec
+                ORDER BY embedding_vec <=> (:vec)::vector
                 LIMIT :limit
             """)
             result = self.session.execute(stmt, {"vec": vec_str, "limit": limit})
@@ -448,11 +448,12 @@ class CharacterRepository(ICharacterRepository):
                         first_appearance=row["first_appearance"],
                         appearance_frequency=row["appearance_frequency"] or 0,
                         embedding=row["embedding"],
-                        _similarity=float(row["similarity"]),
                     )
+                    # _similarity is not a dataclass field — set as a dynamic attribute
+                    c._similarity = float(row["similarity"])
                     characters.append(c)
                 return characters
-        except SQLAlchemyError:
+        except Exception:
             # pgvector not available or query failed, fall through to Python fallback
             logger.debug("pgvector query failed, falling back to in-Python cosine similarity")
 

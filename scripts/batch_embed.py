@@ -1,195 +1,155 @@
 """
-Generate embeddings in batch for all characters without embedding_vec.
+Generate sentence-transformers embeddings in batch for all characters in PostgreSQL.
 
 Usage:
-    DATABASE_URL=postgresql://murim_user:murim_password@localhost:5432/murim_db \
-        python scripts/batch_embed.py [--force] [--page-size 100] [--limit N]
+    DATABASE_URL=postgresql://... python scripts/batch_embed.py [--force] [--batch-size N]
 
 Options:
-    --force       Regenerate embeddings even for characters that already have one
-    --page-size   Characters processed per batch (default: 100)
-    --limit       Stop after N characters (default: all)
-
-Progress is logged every 500 characters. Errors per character are caught and
-logged without aborting the entire batch.
+    --force       Re-generate embeddings even if embedding_vec is already populated
+    --batch-size  Number of characters to encode per inference call (default: 128)
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import sys
 import time
 
+from sqlalchemy import create_engine, text
+
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s",
+    format="%(asctime)s [%(levelname)s] %(message)s",
     datefmt="%H:%M:%S",
 )
-logger = logging.getLogger(__name__)
+log = logging.getLogger(__name__)
+
+PG_URL = os.environ.get("DATABASE_URL", "")
+if not PG_URL or not PG_URL.startswith("postgresql"):
+    log.error("DATABASE_URL must be set to a PostgreSQL connection string.")
+    sys.exit(1)
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Batch embedding generation for characters")
-    parser.add_argument("--force", action="store_true", help="Regenerate existing embeddings")
-    parser.add_argument("--page-size", type=int, default=100, help="Batch size (default: 100)")
-    parser.add_argument("--limit", type=int, default=0, help="Max characters to process (0 = all)")
-    args = parser.parse_args()
+def _to_pg_vector(floats: list[float]) -> str:
+    return "[" + ",".join(f"{v:.8g}" for v in floats) + "]"
 
-    database_url = os.environ.get("DATABASE_URL", "")
-    if not database_url:
-        logger.error("Set DATABASE_URL environment variable before running.")
-        return 1
 
-    # Set DATABASE_URL so app config picks it up
-    os.environ["DATABASE_URL"] = database_url
+def run(force: bool = False, batch_size: int = 128) -> None:
+    engine = create_engine(PG_URL)
 
-    from app.core.unit_of_work import UnitOfWork
-    from app.core.use_cases.generate_embeddings import GenerateEmbeddingsUseCase
-    from app.models.base import SessionLocal
-
-    logger.info("Loading sentence-transformers encoder...")
+    # Load model early so we can fail fast if unavailable.
+    log.info("Loading sentence-transformers model ...")
     try:
         from sentence_transformers import SentenceTransformer
 
         model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
-        encoder = model.encode
-        logger.info("Encoder ready.")
-    except Exception as exc:
-        logger.error("Failed to load encoder: %s", exc)
-        return 1
+    except ImportError:
+        log.error("sentence-transformers not installed. Run: pip install sentence-transformers")
+        sys.exit(1)
+    log.info("Model loaded.")
 
-    # Count characters to process
-    with SessionLocal() as session:
-        from sqlalchemy import text
-
-        if args.force:
-            total_q = session.execute(text("SELECT COUNT(*) FROM characters")).scalar()
+    with engine.connect() as conn:
+        # Fetch characters (optionally skip already-embedded ones).
+        if force:
+            q = "SELECT id::text, name, description FROM characters ORDER BY name"
         else:
-            total_q = session.execute(
-                text("SELECT COUNT(*) FROM characters WHERE embedding_vec IS NULL")
-            ).scalar()
+            q = "SELECT id::text, name, description FROM characters WHERE embedding_vec IS NULL ORDER BY name"
+        rows = conn.execute(text(q)).fetchall()
+        total = len(rows)
+        log.info("Characters to embed: %d (force=%s)", total, force)
+        if total == 0:
+            log.info("Nothing to do.")
+            return
 
-    total = min(total_q, args.limit) if args.limit else total_q
-    logger.info(
-        "Characters to embed: %d (force=%s, limit=%s)",
-        total,
-        args.force,
-        args.limit or "none",
-    )
+        done = 0
+        errors = 0
+        t0 = time.time()
 
-    if total == 0:
-        logger.info("Nothing to do — all characters already have embeddings.")
-        return 0
-
-    processed = 0
-    success = 0
-    failures = 0
-    start_time = time.time()
-
-    offset = 0
-    while True:
-        if args.limit and processed >= args.limit:
-            break
-
-        page_size = args.page_size
-        if args.limit and processed + page_size > args.limit:
-            page_size = args.limit - processed
-
-        with SessionLocal() as session:
-            from sqlalchemy import text as sa_text
-
-            if args.force:
-                rows = session.execute(
-                    sa_text(
-                        "SELECT id FROM characters ORDER BY canonical_name "
-                        "LIMIT :limit OFFSET :offset"
-                    ),
-                    {"limit": page_size, "offset": offset},
-                ).fetchall()
-            else:
-                rows = session.execute(
-                    sa_text(
-                        "SELECT id FROM characters WHERE embedding_vec IS NULL "
-                        "ORDER BY canonical_name LIMIT :limit OFFSET :offset"
-                    ),
-                    {"limit": page_size, "offset": offset},
-                ).fetchall()
-
-        if not rows:
-            break
-
-        character_ids = [str(row[0]) for row in rows]
-
-        for char_id in character_ids:
+        for batch_start in range(0, total, batch_size):
+            batch = rows[batch_start : batch_start + batch_size]
+            # Build text representation for each character.
+            texts = [f"{r[1]}. {r[2]}" if r[2] else r[1] for r in batch]
+            # Batch encode.
             try:
-                with SessionLocal() as session:
-                    from app.repositories.chapter_repository import ChapterRepository
-                    from app.repositories.character_repository import CharacterRepository
-                    from app.repositories.location_repository import LocationRepository
-                    from app.repositories.novel_repository import NovelRepository
-                    from app.repositories.organization_repository import OrganizationRepository
-
-                    uow = UnitOfWork(
-                        session_factory=lambda s=session: s,
-                        character_repo_class=CharacterRepository,
-                        chapter_repo_class=ChapterRepository,
-                        novel_repo_class=NovelRepository,
-                        location_repo_class=LocationRepository,
-                        organization_repo_class=OrganizationRepository,
-                    )
-                    # Use GenerateEmbeddingsUseCase directly
-                    uc = GenerateEmbeddingsUseCase(uow, encoder=encoder)
-                    result = uc.execute(char_id)
-                    if result.success:
-                        success += 1
-                    else:
-                        logger.warning("Failed to embed %s: %s", char_id, result.error)
-                        failures += 1
+                vecs = model.encode(texts, convert_to_numpy=True, show_progress_bar=False)
             except Exception as exc:
-                logger.warning("Error embedding character %s: %s", char_id, exc)
-                failures += 1
+                log.error("Batch encode failed at offset %d: %s", batch_start, exc)
+                errors += len(batch)
+                continue
 
-            processed += 1
-            if processed % 500 == 0 or processed == total:
-                elapsed = time.time() - start_time
-                rate = processed / elapsed if elapsed > 0 else 0
-                eta = (total - processed) / rate if rate > 0 else 0
-                logger.info(
-                    "Progress: %d/%d (%.0f%%) | ✅ %d | ❌ %d | %.1f char/s | ETA %.0fs",
-                    processed,
-                    total,
-                    100 * processed / total,
-                    success,
-                    failures,
-                    rate,
-                    eta,
-                )
+            # Persist each vector.
+            for row, vec in zip(batch, vecs, strict=False):
+                char_id = row[0]
+                vec_str = _to_pg_vector(vec.tolist())
+                embedding_json = json.dumps(vec.tolist())
+                try:
+                    conn.execute(
+                        text(
+                            "UPDATE characters SET "
+                            "embedding_vec = (:vec)::vector, "
+                            "embedding = :emb "
+                            "WHERE id::text = :id"
+                        ),
+                        {"vec": vec_str, "emb": embedding_json, "id": char_id},
+                    )
+                except Exception as exc:
+                    log.warning("Failed to persist embedding for %s: %s", char_id, exc)
+                    errors += 1
+                    continue
+                done += 1
 
-        offset += page_size
-        if not args.force:
-            offset = 0  # When filtering by IS NULL, offset doesn't advance (rows disappear)
+            conn.commit()
+            elapsed = time.time() - t0
+            rate = done / elapsed if elapsed > 0 else 0
+            remaining = (total - done - errors) / rate if rate > 0 else 0
+            log.info(
+                "Progress: %d/%d embedded (%d errors) — %.1f/s — ETA %.0fs",
+                done,
+                total,
+                errors,
+                rate,
+                remaining,
+            )
 
-    elapsed = time.time() - start_time
-    logger.info(
-        "\n── Batch embedding complete ─────────────────────────\n"
-        "  Total processed : %d\n"
-        "  Success         : %d (%.1f%%)\n"
-        "  Failures        : %d (%.1f%%)\n"
-        "  Time elapsed    : %.0fs\n"
-        "  Average rate    : %.1f char/s",
-        processed,
-        success,
-        100 * success / processed if processed else 0,
-        failures,
-        100 * failures / processed if processed else 0,
+    elapsed = time.time() - t0
+    log.info(
+        "\nDone: %d embedded, %d errors in %.1fs",
+        done,
+        errors,
         elapsed,
-        processed / elapsed if elapsed > 0 else 0,
     )
 
-    return 0 if failures == 0 or success / (success + failures) >= 0.95 else 1
+    # Validation query.
+    with engine.connect() as conn:
+        row = conn.execute(
+            text("SELECT COUNT(*) FROM characters WHERE embedding_vec IS NOT NULL")
+        ).fetchone()
+        embedded_count = row[0] if row else 0
+        total_chars = conn.execute(text("SELECT COUNT(*) FROM characters")).fetchone()[0]
+        pct = 100.0 * embedded_count / total_chars if total_chars > 0 else 0
+        log.info(
+            "Validation: %d/%d characters have embedding_vec (%.1f%%)",
+            embedded_count,
+            total_chars,
+            pct,
+        )
+        if pct < 95.0:
+            log.error("Coverage below 95%% threshold!")
+            sys.exit(1)
+        else:
+            log.info("✓ Coverage ≥ 95%% — embedding step complete.")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Batch generate embeddings for all characters")
+    parser.add_argument("--force", action="store_true", help="Re-embed already-embedded characters")
+    parser.add_argument("--batch-size", type=int, default=128, help="Inference batch size")
+    args = parser.parse_args()
+    run(force=args.force, batch_size=args.batch_size)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

@@ -21,22 +21,23 @@ depends_on: str | Sequence[str] | None = None
 
 def upgrade() -> None:
     # On PostgreSQL with pgvector, alter embedding_vec from Text to vector(384).
-    # Uses SAVEPOINT to avoid aborting the enclosing transaction if the ALTER fails
-    # (e.g. when the pgvector extension is not installed — column stays as Text).
-    # On SQLite this is a no-op.
+    # On SQLite this is a no-op (pgvector is not available).
     conn = op.get_bind()
     if conn.dialect.name == "postgresql":
+        # Use SAVEPOINT so a failure doesn't abort the enclosing transaction.
         conn.execute(sa.text("SAVEPOINT alter_embedding_vec"))
         try:
             conn.execute(
                 sa.text(
-                    "ALTER TABLE characters ALTER COLUMN embedding_vec "
-                    "TYPE vector(384) USING embedding_vec::vector"
+                    "ALTER TABLE characters "
+                    "ALTER COLUMN embedding_vec TYPE vector(384) "
+                    "USING embedding_vec::vector"
                 )
             )
             conn.execute(sa.text("RELEASE SAVEPOINT alter_embedding_vec"))
         except Exception:
             conn.execute(sa.text("ROLLBACK TO SAVEPOINT alter_embedding_vec"))
+            conn.execute(sa.text("RELEASE SAVEPOINT alter_embedding_vec"))
 
 
 def downgrade() -> None:

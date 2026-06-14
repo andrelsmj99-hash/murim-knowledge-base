@@ -1,47 +1,423 @@
 """
-Migrate data from murim_dev.db (SQLite) to PostgreSQL.
+Migrate data from SQLite (murim_dev.db) to PostgreSQL.
 
 Usage:
-    DATABASE_URL=postgresql://murim_user:murim_password@localhost:5432/murim_db \
-        python scripts/migrate_sqlite_to_postgres.py [--source murim_dev.db] [--dry-run]
+    DATABASE_URL=postgresql://... python scripts/migrate_sqlite_to_postgres.py
 
-Requirements:
-    - Source SQLite file exists (default: murim_dev.db in project root)
-    - Target Postgres is running with schema already applied (alembic upgrade head)
-    - Python venv activated with all dependencies installed
-
-Migration order respects foreign key constraints:
-    novels → chapters → locations → organizations → characters →
-    aliases → titles → relationships →
-    character_locations → character_organizations → organization_relationships
+The script copies all rows in FK-safe order, converts UUIDs and
+embedding_vec values, and prints a count comparison at the end.
 """
 
-from __future__ import annotations
-
-import argparse
+import json
 import logging
-import sqlite3
+import os
 import sys
-from pathlib import Path
+import uuid as uuid_mod
 
-import sqlalchemy as sa
 from sqlalchemy import create_engine, text
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s",
+    format="%(asctime)s [%(levelname)s] %(message)s",
     datefmt="%H:%M:%S",
 )
-logger = logging.getLogger(__name__)
+log = logging.getLogger(__name__)
 
-# ── Migration order (respects FK dependencies) ────────────────────────────────
+# ---------------------------------------------------------------------------
+# Connection setup
+# ---------------------------------------------------------------------------
 
-MIGRATION_ORDER = [
+SQLITE_URL = "sqlite:///murim_dev.db"
+PG_URL = os.environ.get("DATABASE_URL", "")
+if not PG_URL or not PG_URL.startswith("postgresql"):
+    log.error("DATABASE_URL must be set to a PostgreSQL connection string.")
+    sys.exit(1)
+
+sqlite_engine = create_engine(SQLITE_URL, connect_args={"check_same_thread": False})
+pg_engine = create_engine(PG_URL)
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _uuid(value: str | None) -> str | None:
+    """Normalize UUID string (strip hyphens added by different drivers)."""
+    if value is None:
+        return None
+    try:
+        return str(uuid_mod.UUID(str(value)))
+    except ValueError:
+        return str(value)
+
+
+def _parse_embedding(raw: object) -> list[float] | None:
+    """Convert a JSON-string or list embedding to a list of floats."""
+    if raw is None:
+        return None
+    if isinstance(raw, list):
+        return [float(x) for x in raw]
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return [float(x) for x in parsed]
+        except (json.JSONDecodeError, ValueError):
+            pass
+    return None
+
+
+def _to_pg_vector(raw: object) -> str | None:
+    """Return pgvector literal '[x,y,z,...]' or None."""
+    floats = _parse_embedding(raw)
+    if floats is None:
+        return None
+    return "[" + ",".join(f"{v:.8g}" for v in floats) + "]"
+
+
+# ---------------------------------------------------------------------------
+# Table migration functions
+# ---------------------------------------------------------------------------
+
+
+def _migrate_novels(src, dst) -> int:
+    rows = src.execute(
+        text(
+            "SELECT id, title, author, genre, source_url, description, language, total_chapters FROM novels"
+        )
+    ).fetchall()
+    if not rows:
+        return 0
+    dst.execute(
+        text("""
+        INSERT INTO novels (id, title, author, genre, source_url, description, language, total_chapters)
+        VALUES (:id, :title, :author, :genre, :source_url, :description, :language, :total_chapters)
+        ON CONFLICT DO NOTHING
+    """),
+        [
+            {
+                "id": _uuid(r[0]),
+                "title": r[1],
+                "author": r[2],
+                "genre": r[3],
+                "source_url": r[4],
+                "description": r[5],
+                "language": r[6],
+                "total_chapters": r[7],
+            }
+            for r in rows
+        ],
+    )
+    return len(rows)
+
+
+def _migrate_locations(src, dst) -> int:
+    rows = src.execute(
+        text("SELECT id, name, type, description, region, realm, parent_location_id FROM locations")
+    ).fetchall()
+    if not rows:
+        return 0
+    dst.execute(
+        text("""
+        INSERT INTO locations (id, name, type, description, region, realm, parent_location_id)
+        VALUES (:id, :name, :type, :description, :region, :realm, :parent_location_id)
+        ON CONFLICT DO NOTHING
+    """),
+        [
+            {
+                "id": _uuid(r[0]),
+                "name": r[1],
+                "type": r[2],
+                "description": r[3],
+                "region": r[4],
+                "realm": r[5],
+                "parent_location_id": _uuid(r[6]),
+            }
+            for r in rows
+        ],
+    )
+    return len(rows)
+
+
+def _migrate_organizations(src, dst) -> int:
+    rows = src.execute(
+        text(
+            "SELECT id, name, type, description, parent_org_id, headquarters_id FROM organizations"
+        )
+    ).fetchall()
+    if not rows:
+        return 0
+    dst.execute(
+        text("""
+        INSERT INTO organizations (id, name, type, description, parent_org_id, headquarters_id)
+        VALUES (:id, :name, :type, :description, :parent_org_id, :headquarters_id)
+        ON CONFLICT DO NOTHING
+    """),
+        [
+            {
+                "id": _uuid(r[0]),
+                "name": r[1],
+                "type": r[2],
+                "description": r[3],
+                "parent_org_id": _uuid(r[4]),
+                "headquarters_id": _uuid(r[5]),
+            }
+            for r in rows
+        ],
+    )
+    return len(rows)
+
+
+def _migrate_characters(src, dst) -> int:
+    # SQLite characters table may not have novel_id
+    cols = [row[1] for row in src.execute(text("PRAGMA table_info(characters)")).fetchall()]
+    has_novel_id = "novel_id" in cols
+
+    select_cols = "id, name, canonical_name, gender, description, first_appearance, appearance_frequency, embedding_vec, embedding, archetype"
+    if has_novel_id:
+        select_cols += ", novel_id"
+
+    rows = src.execute(text(f"SELECT {select_cols} FROM characters")).fetchall()
+    if not rows:
+        return 0
+
+    records = []
+    for r in rows:
+        novel_id = _uuid(r[10]) if has_novel_id else None
+        vec = _to_pg_vector(r[7])
+        records.append(
+            {
+                "id": _uuid(r[0]),
+                "name": r[1],
+                "canonical_name": r[2],
+                "gender": r[3],
+                "description": r[4],
+                "first_appearance": r[5],
+                "appearance_frequency": r[6],
+                "embedding_vec": vec,
+                "embedding": r[8],
+                "archetype": r[9],
+                "novel_id": novel_id,
+            }
+        )
+
+    dst.execute(
+        text("""
+        INSERT INTO characters
+            (id, name, canonical_name, gender, description, first_appearance,
+             appearance_frequency, embedding_vec, embedding, archetype, novel_id)
+        VALUES
+            (:id, :name, :canonical_name, :gender, :description, :first_appearance,
+             :appearance_frequency,
+             CASE WHEN :embedding_vec IS NULL THEN NULL
+                  ELSE (:embedding_vec)::vector END,
+             :embedding, :archetype, :novel_id)
+        ON CONFLICT DO NOTHING
+    """),
+        records,
+    )
+    return len(rows)
+
+
+def _migrate_chapters(src, dst) -> int:
+    rows = src.execute(
+        text("SELECT id, novel_id, chapter_number, title, content, word_count FROM chapters")
+    ).fetchall()
+    if not rows:
+        return 0
+    dst.execute(
+        text("""
+        INSERT INTO chapters (id, novel_id, chapter_number, title, content, word_count)
+        VALUES (:id, :novel_id, :chapter_number, :title, :content, :word_count)
+        ON CONFLICT DO NOTHING
+    """),
+        [
+            {
+                "id": _uuid(r[0]),
+                "novel_id": _uuid(r[1]),
+                "chapter_number": r[2],
+                "title": r[3],
+                "content": r[4],
+                "word_count": r[5],
+            }
+            for r in rows
+        ],
+    )
+    return len(rows)
+
+
+def _migrate_aliases(src, dst) -> int:
+    rows = src.execute(
+        text("SELECT id, character_id, alias_type, alias_value FROM aliases")
+    ).fetchall()
+    if not rows:
+        return 0
+    dst.execute(
+        text("""
+        INSERT INTO aliases (id, character_id, alias_type, alias_value)
+        VALUES (:id, :character_id, :alias_type, :alias_value)
+        ON CONFLICT DO NOTHING
+    """),
+        [
+            {
+                "id": _uuid(r[0]),
+                "character_id": _uuid(r[1]),
+                "alias_type": r[2],
+                "alias_value": r[3],
+            }
+            for r in rows
+        ],
+    )
+    return len(rows)
+
+
+def _migrate_titles(src, dst) -> int:
+    rows = src.execute(text("SELECT id, character_id, title FROM titles")).fetchall()
+    if not rows:
+        return 0
+    dst.execute(
+        text("""
+        INSERT INTO titles (id, character_id, title)
+        VALUES (:id, :character_id, :title)
+        ON CONFLICT DO NOTHING
+    """),
+        [{"id": _uuid(r[0]), "character_id": _uuid(r[1]), "title": r[2]} for r in rows],
+    )
+    return len(rows)
+
+
+def _migrate_relationships(src, dst) -> int:
+    rows = src.execute(
+        text("SELECT id, character_id, related_character_id, relationship_type FROM relationships")
+    ).fetchall()
+    if not rows:
+        return 0
+    dst.execute(
+        text("""
+        INSERT INTO relationships (id, character_id, related_character_id, relationship_type)
+        VALUES (:id, :character_id, :related_character_id, :relationship_type)
+        ON CONFLICT DO NOTHING
+    """),
+        [
+            {
+                "id": _uuid(r[0]),
+                "character_id": _uuid(r[1]),
+                "related_character_id": _uuid(r[2]),
+                "relationship_type": r[3],
+            }
+            for r in rows
+        ],
+    )
+    return len(rows)
+
+
+def _migrate_character_locations(src, dst) -> int:
+    rows = src.execute(text("SELECT character_id, location_id FROM character_locations")).fetchall()
+    if not rows:
+        return 0
+    # Load valid IDs from PostgreSQL to skip orphaned junction rows.
+    valid_chars = {r[0] for r in dst.execute(text("SELECT id::text FROM characters")).fetchall()}
+    valid_locs = {r[0] for r in dst.execute(text("SELECT id::text FROM locations")).fetchall()}
+    records = [
+        {"character_id": _uuid(r[0]), "location_id": _uuid(r[1])}
+        for r in rows
+        if _uuid(r[0]) in valid_chars and _uuid(r[1]) in valid_locs
+    ]
+    skipped = len(rows) - len(records)
+    if skipped:
+        log.warning("character_locations: skipping %d orphaned rows", skipped)
+    if not records:
+        return 0
+    dst.execute(
+        text("""
+        INSERT INTO character_locations (character_id, location_id)
+        VALUES (:character_id, :location_id)
+        ON CONFLICT DO NOTHING
+    """),
+        records,
+    )
+    return len(records)
+
+
+def _migrate_character_organizations(src, dst) -> int:
+    cols = [
+        row[1] for row in src.execute(text("PRAGMA table_info(character_organizations)")).fetchall()
+    ]
+    has_role = "role" in cols
+    rows = src.execute(
+        text(
+            "SELECT character_id, organization_id"
+            + (", role" if has_role else "")
+            + " FROM character_organizations"
+        )
+    ).fetchall()
+    if not rows:
+        return 0
+    # Load valid IDs from PostgreSQL to skip orphaned junction rows.
+    valid_chars = {r[0] for r in dst.execute(text("SELECT id::text FROM characters")).fetchall()}
+    valid_orgs = {r[0] for r in dst.execute(text("SELECT id::text FROM organizations")).fetchall()}
+    records = [
+        {
+            "character_id": _uuid(r[0]),
+            "organization_id": _uuid(r[1]),
+            "role": r[2] if has_role else None,
+        }
+        for r in rows
+        if _uuid(r[0]) in valid_chars and _uuid(r[1]) in valid_orgs
+    ]
+    skipped = len(rows) - len(records)
+    if skipped:
+        log.warning("character_organizations: skipping %d orphaned rows", skipped)
+    if not records:
+        return 0
+    dst.execute(
+        text("""
+        INSERT INTO character_organizations (character_id, organization_id, role)
+        VALUES (:character_id, :organization_id, :role)
+        ON CONFLICT DO NOTHING
+    """),
+        records,
+    )
+    return len(records)
+
+
+def _migrate_organization_relationships(src, dst) -> int:
+    rows = src.execute(
+        text(
+            "SELECT id, organization_id, related_organization_id, relationship_type FROM organization_relationships"
+        )
+    ).fetchall()
+    if not rows:
+        return 0
+    dst.execute(
+        text("""
+        INSERT INTO organization_relationships (id, organization_id, related_organization_id, relationship_type)
+        VALUES (:id, :organization_id, :related_organization_id, :relationship_type)
+        ON CONFLICT DO NOTHING
+    """),
+        [
+            {
+                "id": _uuid(r[0]),
+                "organization_id": _uuid(r[1]),
+                "related_organization_id": _uuid(r[2]),
+                "relationship_type": r[3],
+            }
+            for r in rows
+        ],
+    )
+    return len(rows)
+
+
+# ---------------------------------------------------------------------------
+# Count comparison
+# ---------------------------------------------------------------------------
+
+TABLES = [
     "novels",
     "chapters",
-    "locations",
-    "organizations",
     "characters",
+    "organizations",
+    "locations",
     "aliases",
     "titles",
     "relationships",
@@ -51,180 +427,65 @@ MIGRATION_ORDER = [
 ]
 
 
-def get_sqlite_counts(sqlite_path: Path) -> dict[str, int]:
-    conn = sqlite3.connect(str(sqlite_path))
-    try:
-        counts: dict[str, int] = {}
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-        )
-        tables = [row[0] for row in cursor.fetchall() if row[0] != "alembic_version"]
-        for table in tables:
-            cursor.execute(f"SELECT COUNT(*) FROM {table}")  # noqa: S608
-            counts[table] = cursor.fetchone()[0]
-        return counts
-    finally:
-        conn.close()
+def _count(conn, table: str) -> int:
+    row = conn.execute(text(f"SELECT COUNT(*) FROM {table}")).fetchone()
+    return row[0] if row else 0
 
 
-def migrate_table(
-    table: str,
-    sqlite_conn: sqlite3.Connection,
-    pg_engine: sa.Engine,
-    dry_run: bool = False,
-) -> tuple[int, int]:
-    """Migrate one table. Returns (migrated, skipped) counts."""
-    cursor = sqlite_conn.cursor()
-    cursor.execute(f"SELECT * FROM {table}")  # noqa: S608
-    rows = cursor.fetchall()
-    col_names = [d[0] for d in cursor.description]
-
-    if not rows:
-        return 0, 0
-
-    migrated = 0
-    skipped = 0
-
-    if dry_run:
-        logger.info("[DRY-RUN] %s: would migrate %d rows", table, len(rows))
-        return len(rows), 0
-
-    with pg_engine.begin() as pg_conn:
-        # Determine primary key column(s) for conflict detection
-        pk_col = _get_pk_column(table)
-
-        for row in rows:
-            record = dict(zip(col_names, row, strict=False))
-            # Handle NULL embedding_vec (leave as NULL — will be populated by batch_embed.py)
-            if "embedding_vec" in record and record["embedding_vec"] is None:
-                record["embedding_vec"] = None
-
-            if pk_col:
-                # Check if record already exists
-                exists = pg_conn.execute(
-                    text(f"SELECT 1 FROM {table} WHERE {pk_col} = :pk"),  # noqa: S608
-                    {"pk": record[pk_col]},
-                ).fetchone()
-                if exists:
-                    skipped += 1
-                    continue
-
-            cols = ", ".join(record.keys())
-            placeholders = ", ".join(f":{k}" for k in record)
-            pg_conn.execute(
-                text(f"INSERT INTO {table} ({cols}) VALUES ({placeholders})"),  # noqa: S608
-                record,
-            )
-            migrated += 1
-
-    return migrated, skipped
+def _print_counts(src, dst) -> bool:
+    ok = True
+    log.info("%-30s %10s %10s %6s", "TABLE", "SQLITE", "POSTGRES", "MATCH")
+    log.info("-" * 62)
+    for table in TABLES:
+        s = _count(src, table)
+        d = _count(dst, table)
+        match = "✓" if s == d else "✗"
+        if s != d:
+            ok = False
+        log.info("%-30s %10d %10d %6s", table, s, d, match)
+    return ok
 
 
-def _get_pk_column(table: str) -> str | None:
-    pk_map = {
-        "novels": "id",
-        "chapters": "id",
-        "characters": "id",
-        "aliases": "id",
-        "titles": "id",
-        "relationships": "id",
-        "locations": "id",
-        "organizations": "id",
-        "organization_relationships": "id",
-        "character_locations": None,  # composite PK
-        "character_organizations": None,  # composite PK
-    }
-    return pk_map.get(table)
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Migrate SQLite → PostgreSQL")
-    parser.add_argument(
-        "--source",
-        default="murim_dev.db",
-        help="Path to SQLite source database (default: murim_dev.db)",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Print what would be migrated without writing to Postgres",
-    )
-    args = parser.parse_args()
+def main() -> None:
+    log.info("Starting SQLite → PostgreSQL migration")
+    log.info("SQLite: murim_dev.db")
+    log.info("PostgreSQL: %s", PG_URL.split("@")[-1])
 
-    sqlite_path = Path(args.source)
-    if not sqlite_path.exists():
-        logger.error("SQLite source not found: %s", sqlite_path)
-        logger.error("Copy murim_dev.db to the project root before running this script.")
-        return 1
+    with sqlite_engine.connect() as src, pg_engine.connect() as dst:
+        # Migrate in FK-safe order
+        steps = [
+            ("novels", _migrate_novels),
+            ("locations", _migrate_locations),
+            ("organizations", _migrate_organizations),
+            ("characters", _migrate_characters),
+            ("chapters", _migrate_chapters),
+            ("aliases", _migrate_aliases),
+            ("titles", _migrate_titles),
+            ("relationships", _migrate_relationships),
+            ("character_locations", _migrate_character_locations),
+            ("character_organizations", _migrate_character_organizations),
+            ("organization_relationships", _migrate_organization_relationships),
+        ]
+        for table, fn in steps:
+            log.info("Migrating %s ...", table)
+            count = fn(src, dst)
+            dst.commit()
+            log.info("  → %d rows committed", count)
 
-    import os
+        log.info("\nCount comparison:")
+        all_match = _print_counts(src, dst)
 
-    database_url = os.environ.get("DATABASE_URL")
-    if not database_url or "postgresql" not in database_url:
-        logger.error("Set DATABASE_URL to a PostgreSQL connection string before running.")
-        return 1
-
-    logger.info("Source SQLite: %s", sqlite_path)
-    logger.info("Target Postgres: %s", database_url.replace(":murim_password@", ":***@"))
-    if args.dry_run:
-        logger.info("DRY RUN — no data will be written")
-
-    # Count source rows
-    sqlite_counts = get_sqlite_counts(sqlite_path)
-    logger.info("\n── Source SQLite row counts ─────────────────────────")
-    total_source = 0
-    for table, count in sqlite_counts.items():
-        logger.info("  %-35s %6d rows", table, count)
-        total_source += count
-    logger.info("  %-35s %6d total", "", total_source)
-
-    pg_engine = create_engine(database_url)
-    sqlite_conn = sqlite3.connect(str(sqlite_path))
-
-    try:
-        logger.info("\n── Migrating tables ─────────────────────────────────")
-        results: dict[str, tuple[int, int]] = {}
-
-        for table in MIGRATION_ORDER:
-            if table not in sqlite_counts:
-                logger.warning("Table %s not found in SQLite — skipping", table)
-                continue
-            logger.info("Migrating %s (%d rows)...", table, sqlite_counts[table])
-            migrated, skipped = migrate_table(table, sqlite_conn, pg_engine, dry_run=args.dry_run)
-            results[table] = (migrated, skipped)
-            logger.info("  → %d migrated, %d skipped (already existed)", migrated, skipped)
-
-        logger.info("\n── Verification: comparing row counts ───────────────")
-        all_ok = True
-        with pg_engine.connect() as pg_conn:
-            for table in MIGRATION_ORDER:
-                if table not in sqlite_counts:
-                    continue
-                pg_count = pg_conn.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar()  # noqa: S608
-                src_count = sqlite_counts[table]
-                status = "✅" if pg_count == src_count else "❌ MISMATCH"
-                if pg_count != src_count:
-                    all_ok = False
-                logger.info(
-                    "  %-35s SQLite=%6d  Postgres=%6d  %s",
-                    table,
-                    src_count,
-                    pg_count,
-                    status,
-                )
-
-        if all_ok:
-            logger.info("\n✅ Migration complete — all counts match.")
-            return 0
-        else:
-            logger.error("\n❌ Count mismatch detected — investigate before proceeding.")
-            return 1
-
-    finally:
-        sqlite_conn.close()
-        pg_engine.dispose()
+    if all_match:
+        log.info("\n✓ Migration complete — all counts match.")
+    else:
+        log.error("\n✗ Migration complete — DIVERGENCE detected. Check counts above.")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
